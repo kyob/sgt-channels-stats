@@ -20,7 +20,9 @@ if (file_exists($envPath)) {
 // --- KONFIGURACJA ---
 $USERNAME = $_ENV['SGT_USERNAME'] ?? '';
 $PASSWORD = $_ENV['SGT_PASSWORD'] ?? '';
-$REQUEST_TIMEOUT = 30;
+$REQUEST_TIMEOUT = (int)($_ENV['SGT_TIMEOUT'] ?? 30);
+$MAX_RETRIES = (int)($_ENV['SGT_MAX_RETRIES'] ?? 3);
+$RETRY_BACKOFF_FACTOR = (float)($_ENV['SGT_RETRY_BACKOFF'] ?? 2.0);
 
 $BASE_URL = 'https://monitoring.sgt.net.pl/monitoring/';
 $LOGIN_URL = $BASE_URL . 'index.php?action=login';
@@ -34,9 +36,69 @@ function log_msg(string $msg, bool $verbose): void
     }
 }
 
+/**
+ * Wykonuje operację z retry na błędy przejściowe (timeout, connection error).
+ * 
+ * @param callable $operation Funkcja do wykonania
+ * @param int $maxRetries Maksymalna liczba prób
+ * @param float $backoffFactor Współczynnik backoff
+ * @param bool $verbose Czy logować próby
+ * @return mixed Wynik operacji
+ * @throws Exception Gdy wszystkie próby się nie powiodą
+ */
+function retry_on_transient_error(callable $operation, int $maxRetries, float $backoffFactor, bool $verbose)
+{
+    $lastException = null;
+    
+    for ($attempt = 0; $attempt < $maxRetries; $attempt++) {
+        try {
+            return $operation();
+        } catch (Exception $e) {
+            $lastException = $e;
+            $isTransient = false;
+            $errorType = 'Unknown';
+            
+            // Sprawdź czy to błąd przejściowy
+            if (strpos($e->getMessage(), 'timeout') !== false || 
+                strpos($e->getMessage(), 'timed out') !== false) {
+                $isTransient = true;
+                $errorType = 'Timeout';
+            } elseif (strpos($e->getMessage(), 'Connection refused') !== false ||
+                      strpos($e->getMessage(), 'Could not resolve host') !== false ||
+                      strpos($e->getMessage(), 'Failed to connect') !== false ||
+                      strpos($e->getMessage(), 'Connection reset') !== false) {
+                $isTransient = true;
+                $errorType = 'ConnectionError';
+            }
+            
+            if (!$isTransient) {
+                throw $e;
+            }
+            
+            if ($attempt < $maxRetries - 1) {
+                $waitTime = pow($backoffFactor, $attempt);
+                log_msg(sprintf(
+                    'Próba %d/%d nieudana: %s. Ponowienie za %.1fs...',
+                    $attempt + 1,
+                    $maxRetries,
+                    $errorType,
+                    $waitTime
+                ), $verbose);
+                usleep((int)($waitTime * 1000000));
+            } else {
+                log_msg(sprintf('Próba %d/%d nieudana. Brak więcej prób.', $attempt + 1, $maxRetries), $verbose);
+            }
+        }
+    }
+    
+    if ($lastException !== null) {
+        throw $lastException;
+    }
+}
+
 function pobierz_status_json(bool $verbose = false): string
 {
-    global $USERNAME, $PASSWORD, $LOGIN_URL, $TARGET_URL, $REQUEST_TIMEOUT;
+    global $USERNAME, $PASSWORD, $LOGIN_URL, $TARGET_URL, $REQUEST_TIMEOUT, $MAX_RETRIES, $RETRY_BACKOFF_FACTOR;
 
     $results = [
         'status_polaczenia' => 'blad',
@@ -56,8 +118,38 @@ function pobierz_status_json(bool $verbose = false): string
         CURLOPT_CONNECTTIMEOUT => 10,
     ]);
 
+    /**
+     * Helper do wykonywania żądania cURL z obsługą błędów.
+     */
+    $executeCurl = function() use ($ch) {
+        $response = curl_exec($ch);
+        if ($response === false) {
+            $errno = curl_errno($ch);
+            $error = curl_error($ch);
+            
+            if ($errno === CURLE_OPERATION_TIMEDOUT) {
+                throw new Exception('Przekroczono limit czasu połączenia (timeout).');
+            } elseif ($errno === CURLE_COULDNT_RESOLVE_HOST) {
+                throw new Exception('Could not resolve host (DNS error).');
+            } elseif ($errno === CURLE_COULDNT_CONNECT) {
+                throw new Exception('Failed to connect to server.');
+            } elseif ($errno === CURLE_RECV_ERROR || $errno === CURLE_SEND_ERROR) {
+                throw new Exception('Connection reset or network error.');
+            } else {
+                throw new Exception('Błąd cURL: ' . $error);
+            }
+        }
+        
+        $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        if ($httpCode >= 400) {
+            throw new Exception('Błąd HTTP ' . $httpCode);
+        }
+        
+        return $response;
+    };
+
     try {
-        // 1. Logowanie
+        // 1. Logowanie z retry
         log_msg('Logowanie…', $verbose);
         curl_setopt_array($ch, [
             CURLOPT_URL => $LOGIN_URL,
@@ -65,26 +157,7 @@ function pobierz_status_json(bool $verbose = false): string
             CURLOPT_POSTFIELDS => http_build_query(['user' => $USERNAME, 'pass' => $PASSWORD]),
         ]);
 
-        $response = curl_exec($ch);
-        if ($response === false) {
-            $err = curl_error($ch);
-            if (curl_errno($ch) === CURLE_OPERATION_TIMEDOUT) {
-                $results['blad_opis'] = 'Przekroczono limit czasu połączenia.';
-            } else {
-                $results['blad_opis'] = 'Błąd połączenia (serwer nieosiągalny?): ' . $err;
-            }
-            curl_close($ch);
-            @unlink($cookieFile);
-            return json_encode($results, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE);
-        }
-
-        $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        if ($httpCode >= 400) {
-            $results['blad_opis'] = 'Błąd HTTP: ' . $httpCode;
-            curl_close($ch);
-            @unlink($cookieFile);
-            return json_encode($results, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE);
-        }
+        $response = retry_on_transient_error($executeCurl, $MAX_RETRIES, $RETRY_BACKOFF_FACTOR, $verbose);
 
         // Sprawdzenie czy nie wyrzuciło nas z powrotem do logowania (zły login/hasło)
         if (strpos($response, 'name="user"') !== false) {
@@ -94,7 +167,7 @@ function pobierz_status_json(bool $verbose = false): string
             return json_encode($results, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE);
         }
 
-        // 2. Pobranie strony z kanałami
+        // 2. Pobranie strony z kanałami z retry
         log_msg('Pobieranie listy kanałów…', $verbose);
         curl_setopt_array($ch, [
             CURLOPT_URL => $TARGET_URL,
@@ -102,17 +175,7 @@ function pobierz_status_json(bool $verbose = false): string
             CURLOPT_POSTFIELDS => '',
         ]);
 
-        $response = curl_exec($ch);
-        if ($response === false) {
-            if (curl_errno($ch) === CURLE_OPERATION_TIMEDOUT) {
-                $results['blad_opis'] = 'Przekroczono limit czasu połączenia.';
-            } else {
-                $results['blad_opis'] = 'Błąd połączenia (serwer nieosiągalny?): ' . curl_error($ch);
-            }
-            curl_close($ch);
-            @unlink($cookieFile);
-            return json_encode($results, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE);
-        }
+        $response = retry_on_transient_error($executeCurl, $MAX_RETRIES, $RETRY_BACKOFF_FACTOR, $verbose);
 
         curl_close($ch);
         @unlink($cookieFile);
@@ -152,7 +215,23 @@ function pobierz_status_json(bool $verbose = false): string
         log_msg('Gotowe.', $verbose);
 
     } catch (Throwable $e) {
-        $results['blad_opis'] = $e->getMessage();
+        $errorMsg = $e->getMessage();
+        
+        // Klasyfikacja błędów
+        if (strpos($errorMsg, 'timeout') !== false || strpos($errorMsg, 'timed out') !== false) {
+            $results['blad_opis'] = 'Przekroczono limit czasu połączenia (timeout po wszystkich próbach).';
+        } elseif (strpos($errorMsg, 'Could not resolve host') !== false || strpos($errorMsg, 'DNS error') !== false) {
+            $results['blad_opis'] = 'Błąd połączenia: nie można rozwiązać nazwy DNS.';
+        } elseif (strpos($errorMsg, 'Failed to connect') !== false || strpos($errorMsg, 'Connection refused') !== false) {
+            $results['blad_opis'] = 'Błąd połączenia: połączenie odrzucone przez serwer.';
+        } elseif (strpos($errorMsg, 'Connection reset') !== false || strpos($errorMsg, 'network error') !== false) {
+            $results['blad_opis'] = 'Błąd połączenia: połączenie zostało przerwane.';
+        } elseif (strpos($errorMsg, 'HTTP') !== false) {
+            $results['blad_opis'] = $errorMsg;
+        } else {
+            $results['blad_opis'] = 'Nieoczekiwany błąd: ' . $errorMsg;
+        }
+        
         if (isset($ch)) curl_close($ch);
         if (isset($cookieFile) && file_exists($cookieFile)) @unlink($cookieFile);
     }
